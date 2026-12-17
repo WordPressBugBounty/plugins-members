@@ -39,7 +39,23 @@ function members_has_post_permissions( $post_id = '' ) {
  * @return array
  */
 function members_get_post_roles( $post_id ) {
-	return get_post_meta( $post_id, '_members_access_role', false );
+	return members_filter_blank_roles( get_post_meta( $post_id, '_members_access_role', false ) );
+}
+
+/**
+ * Drops blank and non-string values from a list of stored role meta values. Old installs can
+ * have empty rows saved before blanks were blocked, and an empty row is not a restriction.
+ *
+ * @since  3.3.6
+ * @access public
+ * @param  mixed  $roles  Raw meta values.
+ * @return array
+ */
+function members_filter_blank_roles( $roles ) {
+
+	return array_values( array_filter( (array) $roles, static function ( $role ) {
+		return is_string( $role ) && '' !== trim( $role );
+	} ) );
 }
 
 /**
@@ -129,7 +145,7 @@ function members_get_post_roles_for_rest( $post_id ) {
 	$roles = members_get_post_roles( $post_id );
 
 	if ( empty( $roles ) ) {
-		$legacy = get_post_meta( $post_id, '_role', false );
+		$legacy = members_filter_blank_roles( get_post_meta( $post_id, '_role', false ) );
 
 		if ( ! empty( $legacy ) ) {
 			$roles = array();
@@ -507,11 +523,21 @@ function members_lock_restricted_post( $required, $post = null ) {
 	// A restricted post looks different depending on who is looking, so the page must not be
 	// cached for everyone, whether this visitor sees the post or the message. Feeds show
 	// everyone the same thing.
-	if ( ! is_admin() && ! is_feed() && members_post_or_ancestor_has_role_meta( $post->ID ) ) {
+	$restricted = members_post_or_ancestor_has_role_meta( $post->ID );
+
+	if ( $restricted && ! is_admin() && ! is_feed() ) {
 		members_do_not_cache_page( 'content_permissions' );
 	}
 
-	if ( members_can_current_user_view_post( $post->ID ) || ! apply_filters( 'members_lock_restricted_posts', true, $post ) ) {
+	// With no role meta on the post or its parents, only a `members_can_user_view_post` filter
+	// could block it. Skip the full check (which loads the post's meta) when none is hooked.
+	// Role meta supplied only through a `get_post_metadata` filter isn't seen here; see
+	// members_post_has_role_meta().
+	if ( ! $restricted && ! has_filter( 'members_can_user_view_post' ) ) {
+		return $required;
+	}
+
+	if ( ! apply_filters( 'members_lock_restricted_posts', true, $post ) || members_can_current_user_view_post( $post->ID ) ) {
 		return $required;
 	}
 
@@ -1003,8 +1029,8 @@ function members_is_rest_read_request() {
  */
 function members_convert_old_post_meta( $post_id ) {
 
-	// Check if there are any meta values for the '_role' meta key.
-	$old_roles = get_post_meta( $post_id, '_role', false );
+	// Check if there are any meta values for the '_role' meta key, ignoring blank ones.
+	$old_roles = members_filter_blank_roles( get_post_meta( $post_id, '_role', false ) );
 
 	// Never mutate the database during a REST read (e.g. the posts_results backstop and the
 	// front-end permission checks run on unauthenticated GETs). Report the legacy roles read-only
@@ -1019,11 +1045,15 @@ function members_convert_old_post_meta( $post_id ) {
 		// Delete the old '_role' post meta.
 		delete_post_meta( $post_id, '_role' );
 
-		// Check if there are any roles for the '_members_access_role' meta key.
-		$new_roles = get_post_meta( $post_id, '_members_access_role', false );
+		// Check if there are any roles for the '_members_access_role' meta key. Blank rows don't
+		// count, or a real legacy role would be dropped without being converted.
+		$new_roles = members_get_post_roles( $post_id );
 
 		// If new roles were found, don't do any conversion.
 		if ( empty( $new_roles ) ) {
+
+			// Any rows left under the new key are blank or not text, so clear them out.
+			delete_post_meta( $post_id, '_members_access_role' );
 
 			// Loop through the old meta values for '_role' and add them to the new '_members_access_role' meta key.
 			foreach ( $old_roles as $role )
@@ -1195,7 +1225,7 @@ function members_post_or_ancestor_has_role_meta( $post_id ) {
 
 		$seen[ $current ] = true;
 
-		if ( get_post_meta( $current, '_members_access_role', false ) || get_post_meta( $current, '_role', false ) ) {
+		if ( members_post_has_role_meta( $current ) ) {
 			return true;
 		}
 
@@ -1209,6 +1239,37 @@ function members_post_or_ancestor_has_role_meta( $post_id ) {
 	}
 
 	return false;
+}
+
+/**
+ * Whether a post has `_members_access_role` or legacy `_role` meta.
+ *
+ * `get_post_meta()` loads all of a post's meta the first time it's asked, which adds up when
+ * this runs for every post on a page. Unless the post's meta is already in memory, ask the
+ * database about just these two keys instead. With a persistent object cache (Redis, Memcached)
+ * we always ask the database, since checking that cache would itself pull all the meta into
+ * memory. The direct query skips `get_post_metadata` filters, so role meta that only exists
+ * through one isn't seen by it.
+ *
+ * @since  3.3.6
+ * @access public
+ * @param  int  $post_id  Post ID.
+ * @return bool
+ */
+function members_post_has_role_meta( $post_id ) {
+
+	global $wpdb;
+
+	if ( ! wp_using_ext_object_cache() && false !== wp_cache_get( $post_id, 'post_meta' ) ) {
+		return (bool) ( get_post_meta( $post_id, '_members_access_role', false ) || get_post_meta( $post_id, '_role', false ) );
+	}
+
+	return (bool) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT 1 FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key IN ( '_members_access_role', '_role' ) LIMIT 1",
+			$post_id
+		)
+	);
 }
 
 /**
